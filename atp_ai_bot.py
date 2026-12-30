@@ -28,6 +28,30 @@ Everything else is the Python standard library. Python 3.8+.  Set ATP_SKIP_SETUP
 Environment: TELEGRAM_BOT_TOKEN, MASB_API_KEY, MASB_BASE_URL, MASB_MODEL, ATP_BOT_HOME (data folder, default ~/.atp-bot),
 ATP_OPEN=1, ATP_DAILY_LIMIT (guest messages/day), ATP_UPLOAD_TTL_HOURS (auto-delete uploads, default 24), GITHUB_CLIENT_ID.
 """
+
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+# ║                         BOT TOKEN CONFIGURATION                              ║
+# ║  Fill in between the quotes, save, then run:  python atp_ai_bot.py           ║
+# ║  Anything left empty is asked for at start-up (or taken from the environment).║
+# ║  KEEP THIS FILE PRIVATE once it holds your token and key.                    ║
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+
+BOT_TOKEN = "9137664831:AAHAQz2iGGCSdKn-Wr3u6pKiOhNYFmmBCGM"             # from @BotFather, e.g. "123456789:AAF..."
+OWNER_ID = "9232177140"              # your numeric Telegram ID, e.g. "123456789" (empty = pair with /pair CODE)
+
+API_BASE_URL = "https://ai.masb.web.id/v1"          # main AI API, e.g. "https://ai.masb.web.id/v1"
+API_KEY = "sk-bansos247-free-ai"               # main AI API key
+API_MODEL = ""             # optional: default model ID (empty = pick at first start)
+
+STORAGE_CHANNEL_ID = "-1004455377525"    # channel that receives a copy of every file, e.g. "-1001234567890"
+BACKUP_CHANNEL_ID = "-1004455377525"     # channel for database backup files (empty = use the storage channel)
+
+GITHUB_CLIENT_ID = ""      # optional: OAuth App Client ID for GitHub sign-in
+
+# The bot must be an ADMIN of both channels. If you later change the API or a channel from inside the
+# bot, that change is kept; editing the value here again overrides it at the next start.
+# ═══════════════════════════ end of configuration ═════════════════════════════
+
 import sys
 
 if sys.version_info < (3, 8):
@@ -41,6 +65,7 @@ import datetime
 import difflib
 import fnmatch
 import getpass
+import hashlib
 import html
 import io
 import importlib
@@ -1507,10 +1532,18 @@ class Access:
         rows = self.q("SELECT * FROM file_log ORDER BY id DESC LIMIT ? OFFSET ?", limit, offset)
         return rows, total
 
+    def _channel(self, key, env):
+        value = str(self.setting(key) or os.environ.get(env, "")).strip()
+        return int(value) if value.lstrip("-").isdigit() else None
+
     @property
     def storage_channel(self):
-        value = self.setting("storage_channel") or os.environ.get("ATP_STORAGE_CHANNEL", "")
-        return int(value) if value and value.lstrip("-").isdigit() else None
+        return self._channel("storage_channel", "ATP_STORAGE_CHANNEL")
+
+    @property
+    def backup_channel(self):
+        """Where database backups go: its own channel, otherwise the storage channel."""
+        return self._channel("backup_channel", "ATP_BACKUP_CHANNEL") or self.storage_channel
 
     def set_limit(self, uid, column, value):
         assert column in ("storage_mb", "daily_limit")
@@ -2102,7 +2135,8 @@ class PanelMixin:
                      [btn(f"🛠 Maintenance: {'on' if maint else 'off'}", "a:maint"), btn("✏️ Welcome text", "a:ask:welcome")],
                      [btn("🧹 Delete old uploads now", "a:clean")],
                      [btn("💬 All chats", "a:allchats:0"), btn("🗂 Recent files", "a:files:0")],
-                     [btn("🗄 Storage channel", "a:ask:storage_channel"), btn("♻️ Backup now", "a:dbbackup")],
+                     [btn("🗄 Storage channel", "a:ask:storage_channel"), btn("🧾 Backup channel", "a:ask:backup_channel")],
+                     [btn("♻️ Backup now", "a:dbbackup")],
                      [btn("📤 Export DB", "a:dbexport"), btn("📥 Import DB", "a:dbimport")],
                      [btn("🤖 AI APIs (main + extra)", "x:list"), btn("📚 Library", "h:library")]]
         rows.append([btn("🏠 Menu", "h:menu")])
@@ -2139,6 +2173,7 @@ class PanelMixin:
                  f"💾 All users' files: {human(dir_size(USERS_DIR))}",
                  f"🖥 VPS disk: {human(disk.free)} free of {human(disk.total)}",
                  f"🗄 Storage channel: {a.storage_channel or 'not set'}",
+                 f"🧾 Backup channel: {a.backup_channel or 'not set'}",
                  f"🤖 API: {core.SET.base_url}  ·  model {core.SET.model}",
                  f"➕ Extra APIs: " + (", ".join(p["name"] for p in self.providers.items) or "none"),
                  f"📚 Library: {a.q('SELECT COUNT(*) c FROM library')[0]['c']} files, "
@@ -2260,6 +2295,8 @@ class PanelMixin:
            "ban": "Send the user ID to ban.", "welcome": "Send the new welcome text for the menu.",
            "minfree": "Send how many MB must stay free on the VPS (number).",
            "storage": "Send the storage limit in MB (number).", "daily": "Send the messages-per-day limit (0 = unlimited).",
+           "backup_channel": "Send the backup channel's ID, e.g. -1001234567890.\nAdd this bot as admin of that channel first - "
+                             "database backup files are posted and pinned there.",
            "storage_channel": "Send the storage channel's ID, e.g. -1001234567890.\nAdd this bot as admin of that channel first - "
                               "every file is copied there, and the bot's own database is backed up and pinned there."}
 
@@ -2393,17 +2430,18 @@ class PanelMixin:
             if not s.pending_api_url:
                 return s.say("Start again with /changeapi.")
             return threading.Thread(target=self._safe, args=(s, self.change_api, s, s.pending_api_url, value), daemon=True).start()
-        if kind == "storage_channel":
+        if kind in ("storage_channel", "backup_channel"):
             neg = value.lstrip("-")
             if not neg.isdigit():
                 return s.say("That must be a number, e.g. -1001234567890.")
             channel = int(value)
             try:
-                self.send(channel, f"✅ ATP AI bot is connected to this channel as its storage channel (set by {self.access.name(s.user.uid)}).")
+                self.send(channel, f"✅ ATP AI bot is connected to this channel as its {kind.replace('_', ' ')} (set by {self.access.name(s.user.uid)}).")
             except Exception as e:  # noqa: BLE001
                 return s.say(f"⚠️ Could not post in that channel: {e}\nMake sure the bot is an admin there with permission to post, then try again.")
-            self.access.set_setting("storage_channel", channel)
-            return s.say("✅ Storage channel connected. Every file and a database backup will be copied there.")
+            self.access.set_setting(kind, channel)
+            what = "A copy of every file will be kept there." if kind == "storage_channel" else "Database backups will go there."
+            return s.say(f"✅ {kind.replace('_', ' ').capitalize()} connected. {what}")
         if not value.isdigit():
             return s.say("That must be a number. Open the panel and try again.")
         number = int(value)
@@ -2455,10 +2493,10 @@ class PanelMixin:
 
     # ---- database backup / export / import ----
     def manual_backup(self, s):
-        if not self.access.storage_channel:
-            return s.say("Set a storage channel first (Storage channel button).")
+        if not self.access.backup_channel:
+            return s.say("Set a backup or storage channel first (panel buttons).")
         mid = self.backup_db()
-        s.say(f"♻️ Backup created and pinned in the storage channel (message {mid})." if mid else "⚠️ Backup failed - check the bot can post in that channel.")
+        s.say(f"♻️ Backup created and pinned in the backup channel (message {mid})." if mid else "⚠️ Backup failed - check the bot can post in that channel.")
 
     def export_db(self, s):
         with tempfile.TemporaryDirectory() as folder:
@@ -2486,7 +2524,7 @@ class PanelMixin:
             safety = BOT_HOME / f"bot_before_import_{time.strftime('%Y%m%d_%H%M%S')}.sqlite3"
             try:
                 shutil.copy2(BOT_HOME / "bot.sqlite3", safety)
-                if self.access.storage_channel:
+                if self.access.backup_channel:
                     self.backup_db(pin=False)
             except Exception as e:  # noqa: BLE001
                 return s.say(f"⚠️ Could not back up the current database first, so the import was cancelled: {e}")
@@ -3321,7 +3359,7 @@ class LibraryMixin:
 
     def lib_changed(self):
         """Like main.py: a fresh database backup after the catalogue changes."""
-        if self.access.storage_channel:
+        if self.access.backup_channel:
             threading.Thread(target=self.backup_db, daemon=True).start()
 
     def lib_input(self, s, kind, target, text):
@@ -3567,7 +3605,7 @@ class Bot(ApiMixin, GroupMixin, LibraryMixin, FilesMixin, PanelMixin, SupportMix
 
     def backup_db(self, pin=True):
         """Snapshot the bot's own database (users, roles, limits, support, file log, settings) to the storage channel."""
-        channel = self.access.storage_channel
+        channel = self.access.backup_channel
         if not channel:
             return None
         with tempfile.TemporaryDirectory() as folder:
@@ -3599,7 +3637,7 @@ class Bot(ApiMixin, GroupMixin, LibraryMixin, FilesMixin, PanelMixin, SupportMix
 
     def restore_pinned_db(self):
         """On startup, if there is no local database yet, try to recover it from the pinned channel backup."""
-        channel = self.access.storage_channel
+        channel = self.access.backup_channel
         if not channel or self.access.all_users():          # only a brand-new database is replaced
             return
         try:
@@ -4309,6 +4347,34 @@ def ensure_requirements(can_prompt, force=False):
             core.save_cfg(git_declined=True)
 
 
+def changed_in_file(value, seen):
+    """True when a configuration-area value is filled in and differs from the one applied last time,
+    so that changes made later from inside the bot are not undone by every restart."""
+    mark = hashlib.sha256(value.encode()).hexdigest() if value else ""
+    return (mark, bool(mark) and mark != seen)
+
+
+def apply_api_config():
+    """API URL / key / model and GitHub client id from the configuration area."""
+    for name, value, key in (("base_url", API_BASE_URL.strip().rstrip("/"), "base_url"), ("api_key", API_KEY.strip(), "api_key"),
+                             ("model", API_MODEL.strip(), "model"), (None, GITHUB_CLIENT_ID.strip(), "github_client_id")):
+        mark, changed = changed_in_file(value, core.CFG.get("file_" + key))
+        if changed:
+            core.save_cfg(**{key: value, "file_" + key: mark})
+            if name:
+                setattr(core.SET, name, value)
+
+
+def apply_channel_config(access):
+    for key, value in (("storage_channel", str(STORAGE_CHANNEL_ID).strip()), ("backup_channel", str(BACKUP_CHANNEL_ID).strip())):
+        if value and not value.lstrip("-").isdigit():
+            sys.exit(f"Configuration: {key.upper()}_ID must be a number like -1001234567890, not {value!r}.")
+        mark, changed = changed_in_file(value, access.setting("file_" + key))
+        if changed:
+            access.set_setting(key, value)
+            access.set_setting("file_" + key, mark)
+
+
 def setup_api(tty):
     """API key + model for the bot (shared by all users)."""
     for _ in range(3):
@@ -4359,9 +4425,15 @@ def main():
     ensure_requirements(tty, force=args.setup)
     if args.setup:
         return print("Setup done.")
+    owner_id = str(OWNER_ID).strip()
+    if owner_id:
+        if not owner_id.isdigit():
+            sys.exit("Configuration: OWNER_ID must be your numeric Telegram ID.")
+        os.environ["OWNER_ID"] = owner_id
+    apply_api_config()
     try:
         setup_api(tty)
-        token = args.token or os.environ.get("TELEGRAM_BOT_TOKEN") or core.CFG.get("telegram_token")
+        token = args.token or BOT_TOKEN.strip() or os.environ.get("TELEGRAM_BOT_TOKEN") or core.CFG.get("telegram_token")
         asked = False
         if not token:
             if not tty:
@@ -4384,6 +4456,13 @@ def main():
         bot.api("setMyCommands", commands=[{"command": c, "description": d[:250]} for c, d in COMMANDS])
     except Exception as e:  # noqa: BLE001
         print(f"(could not register the command list: {e})")
+    apply_channel_config(bot.access)
+    for label, channel in (("Storage", bot.access.storage_channel), ("Backup", bot.access.backup_channel)):
+        if channel:
+            try:
+                bot.api("getChat", chat_id=channel)
+            except Exception as e:  # noqa: BLE001
+                print(f"WARNING: {label} channel {channel} is not reachable ({e}). Add the bot to it as an admin.")
     bot.restore_pinned_db()
     if bot.access.owner is not None and not bot.access.user(bot.access.owner):
         bot.access.add(bot.access.owner, "owner")
