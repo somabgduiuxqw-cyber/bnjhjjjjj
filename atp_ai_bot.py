@@ -36,6 +36,7 @@ if sys.version_info < (3, 8):
 import argparse
 import base64
 import collections
+import concurrent.futures
 import datetime
 import difflib
 import fnmatch
@@ -130,12 +131,16 @@ class Stopped(Exception):
 RETRY_CODES = {429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 530}
 
 
-def api_request(path, payload=None, stream=False, stop=None):
+ROUTER = None          # optional: model -> (base_url, api_key, real_model) for extra API providers
+GIT_HOME = None        # optional: empty HOME for git so the server's own git logins are never used
+
+
+def api_request(path, payload=None, stream=False, stop=None, base=None, key=None):
     req = urllib.request.Request(
-        SET.base_url + path,
+        (base or SET.base_url) + path,
         data=json.dumps(payload).encode() if payload is not None else None,
         headers={
-            "Authorization": f"Bearer {SET.api_key}",
+            "Authorization": f"Bearer {key or SET.api_key}",
             "Content-Type": "application/json",
             "Accept": "text/event-stream" if stream else "application/json",
             "User-Agent": "atp-code/" + VERSION,
@@ -200,11 +205,15 @@ def _finish_calls(calls):
 def chat(messages, tools=None, on_text=None, stream=True, stop=None, resp_slot=None, model=None):
     """One model call. Returns (text, tool_calls). Raises Stopped if `stop` is set meanwhile."""
     payload = {"model": model or SET.model, "messages": messages}
+    base = key = None
+    route = ROUTER(payload["model"]) if ROUTER else None
+    if route:
+        base, key, payload["model"] = route
     if tools:
         payload["tools"] = tools
     try:
         if not stream:
-            r = api_request("/chat/completions", payload, stop=stop)
+            r = api_request("/chat/completions", payload, stop=stop, base=base, key=key)
             if resp_slot is not None:
                 resp_slot[:] = [r]
             with r:
@@ -220,7 +229,7 @@ def chat(messages, tools=None, on_text=None, stream=True, stop=None, resp_slot=N
 
         payload["stream"] = True
         parts, calls = [], {}
-        r = api_request("/chat/completions", payload, stream=True, stop=stop)
+        r = api_request("/chat/completions", payload, stream=True, stop=stop, base=base, key=key)
         if resp_slot is not None:
             resp_slot[:] = [r]
         with r:
@@ -455,6 +464,7 @@ class Agent:
         self.persist = True  # save conversations to chats_dir
         self.chats_dir = CHATS_DIR
         self.sandbox = None          # Path: file tools may only touch files inside this folder
+        self.extra_roots = []        # more folders allowed besides the sandbox (a shared group repository)
         self.allow_shell = True      # False: the bash tool is disabled
         self.gh_token_fn = gh_token  # whose GitHub login git uses inside the shell tool
         self.free_space = None       # callable -> bytes this user may still write (None = unlimited)
@@ -583,17 +593,22 @@ Environment:
         """True if p is within the sandbox (always True when there is no sandbox). Symlinks are resolved."""
         if self.sandbox is None:
             return True
-        try:
-            Path(p).resolve().relative_to(Path(self.sandbox).resolve())
-            return True
-        except ValueError:
-            return False
+        target = Path(p).resolve()
+        for root in [self.sandbox] + list(self.extra_roots):
+            try:
+                target.relative_to(Path(root).resolve())
+                return True
+            except ValueError:
+                pass
+        return False
 
     def resolve(self, p):
         path = Path(os.path.expanduser(p))
         r = (path if path.is_absolute() else self.cwd / path).resolve()
         if not self.inside(r):
             raise PermissionError("access denied: that path is outside your own workspace")
+        if not self.allow_shell and any(part.lower() == ".git" for part in r.parts):
+            raise PermissionError("access denied: git's internal files can't be read or changed")
         return r
 
     def rel(self, p):
@@ -940,6 +955,15 @@ def gh_user():
     return CFG.get("github_user") or {}
 
 
+def isolate_git(env):
+    """Ignore the server's global git config, credential stores and ~/.netrc."""
+    if GIT_HOME:
+        env.update(HOME=str(GIT_HOME), XDG_CONFIG_HOME=str(GIT_HOME), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        env.pop("GIT_ASKPASS", None)
+        env.pop("SSH_ASKPASS", None)
+    return env
+
+
 def git_env(token=None):
     """Environment that lets `git` talk to github.com with our token, without writing it to disk."""
     env = os.environ.copy()
@@ -1052,15 +1076,26 @@ def gh_fork(token, full_name):
     return gh_api("POST", f"/repos/{full_name}/forks", token, {})
 
 
+def origin_repo(path):
+    """owner/name of a cloned GitHub repository, read from its config."""
+    try:
+        m = re.search(r"github\.com[/:]([\w.-]+/[\w.-]+?)(?:\.git)?\s*$", (Path(path) / ".git" / "config").read_text(), re.M)
+        return m.group(1) if m else ""
+    except OSError:
+        return ""
+
+
 def gh_clone(full_name, parent, token, say=None, upstream=None, user=None):
     """Clone owner/name into parent/<name> (reuses an existing clone). Returns the path."""
     say = say or (lambda m: None)
-    if not REPO_RE.match(full_name):
+    if not REPO_RE.match(full_name) or {".", ".."} & set(full_name.split("/")):
         raise GitHubError("Use the form owner/name")
     parent = Path(parent)
     parent.mkdir(parents=True, exist_ok=True)
     dest = parent / full_name.split("/")[1]
-    env = git_env(token)
+    env = isolate_git(git_env(token))
+    if (dest / ".git").is_dir() and origin_repo(dest).lower() != full_name.lower():
+        dest = parent / full_name.replace("/", "-")          # same name, different owner: keep them apart
     if (dest / ".git").is_dir():
         say(f"Using existing clone at {dest}")
         subprocess.run(["git", "pull", "--ff-only"], cwd=dest, env=env, capture_output=True, text=True)
@@ -1192,6 +1227,9 @@ COMMANDS = [
     ("settings", "Chat view, auto-send, photos, model"),
     ("support", "Send a message to the owner or an admin"),
     ("github", "GitHub menu: sign in, repos, commit, push"),
+    ("library", "Browse and download shared files"),
+    ("group", "Group work: share a repository by link"),
+    ("pull", "git pull"),
     ("get", "Send me a file from your workspace: /get name"),
     ("stop", "Stop the running task (/stop all also clears the queue)"),
     ("queue", "Show queued requests"),
@@ -1231,7 +1269,8 @@ OWNER_COMMANDS = [
     ("remove", "Remove a user and their data: /remove USER_ID"),
     ("auto", "Toggle auto-approve for your own commands"),
     ("allchats", "Browse every user's saved chats"),
-    ("changeapi", "Change the AI API base URL and key"),
+    ("changeapi", "Set the main API base URL and key"),
+    ("apis", "Main and extra AI APIs: add or delete"),
     ("exportdb", "Export the bot's database"),
     ("importdb", "Import a database file"),
 ]
@@ -1315,6 +1354,12 @@ class Access:
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
             CREATE TABLE IF NOT EXISTS file_log (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
                 name TEXT, relpath TEXT, kind TEXT, size INTEGER, storage_message_id INTEGER, created_at REAL);
+            CREATE TABLE IF NOT EXISTS repo_groups (code TEXT PRIMARY KEY, creator INTEGER, repo TEXT, dir TEXT, created_at REAL);
+            CREATE TABLE IF NOT EXISTS group_members (code TEXT, user_id INTEGER, joined_at REAL, PRIMARY KEY (code, user_id));
+            CREATE TABLE IF NOT EXISTS categories (key TEXT PRIMARY KEY, label TEXT, extensions TEXT, position INTEGER);
+            CREATE TABLE IF NOT EXISTS library (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, original_name TEXT, category TEXT,
+                description TEXT, file_id TEXT, kind TEXT, size INTEGER, storage_message_id INTEGER, uploaded_by INTEGER,
+                uploaded_at REAL, downloads INTEGER NOT NULL DEFAULT 0);
             """)
         self._migrate_json()
 
@@ -1540,8 +1585,15 @@ class Session:
         a.allow_shell = self.owner
         a.auto = not self.owner                      # guests cannot run commands, so edits inside their folder need no prompts
         a.gh_token_fn = user.gh_token
-        a.free_space = None if self.owner else (lambda: bot.space_left(user))
+        def free_space():                       # files in a shared repository count against its creator
+            if self.group:
+                g = bot.group(self.group)
+                return bot.space_left(User(g["creator"])) if g else 0
+            return None if self.owner else bot.space_left(user)
+        a.free_space = free_space
         a.model = user.get("model") or core.SET.model
+        if "::" in a.model and not bot.providers.route(a.model):
+            a.model = core.SET.model
         a.extra["send_file"] = (SEND_FILE, self.t_send_file)
         base_prompt = a.system_prompt
         a.system_prompt = lambda: base_prompt() + (
@@ -1559,6 +1611,9 @@ class Session:
         self.touched, self.sent_now = {}, set()      # files changed / already sent during the current request
         self.awaiting = None            # (kind, target) while we wait for typed text
         self.pending_api_url = None     # held between the two steps of /changeapi
+        self.pending_xapi = {}          # extra API being added
+        self.group = None               # code of the group repository this chat is working in
+        self.bulk, self.bulk_count, self.upload, self.newcat = None, 0, None, ""
         self.fm = {"gen": 0, "dir": user.files, "items": [], "selected": set(), "page": 0}
         self.warned_full = False
         self.pending = collections.deque()
@@ -1607,7 +1662,8 @@ class Session:
             done = threading.Event()
             threading.Thread(target=self._typing, args=(done,), daemon=True).start()
             try:
-                self.agent.run(item["text"], images=item.get("images"))
+                if self.bot.check_group(self):
+                    self.agent.run(item["text"], images=item.get("images"))
             except Exception as e:  # noqa: BLE001
                 self.say("⚠️ " + core.describe_error(e))
             finally:
@@ -1732,10 +1788,10 @@ class Session:
         items, self.touched = list(self.touched.items()), {}
         files = []
         for p, verb in items:
-            try:
-                parts = p.relative_to(self.user.files.resolve()).parts
-            except ValueError:
+            base = next((r for r in [self.user.files, *self.agent.extra_roots] if self._under(p, r)), None)
+            if base is None:
                 continue
+            parts = p.relative_to(Path(base).resolve()).parts
             if (not p.is_file() or p in self.sent_now or p.stat().st_size > 45 * 1024 * 1024
                     or any(x.startswith(".") or x in core.SKIP_DIRS for x in parts)):
                 continue
@@ -1967,6 +2023,7 @@ class PanelMixin:
     def home_markup(self, uid):
         rows = [[btn("🗂 My files", "h:files"), btn("💬 My chats", "h:chats")],
                 [btn("🆕 New chat", "h:new"), btn("📊 My usage", "h:usage")],
+                [btn("📚 Library", "h:library"), btn("👥 Group work", "h:group")],
                 [btn("⚙️ Settings", "h:settings"), btn("🆘 Support", "h:support")],
                 [btn("🐙 GitHub", "h:github"), btn("❓ Help", "h:help")]]
         if self.access.is_admin(uid):
@@ -2009,7 +2066,7 @@ class PanelMixin:
             return self.cmd_menu(s, "")
         actions = {"files": self.cmd_files, "chats": self.cmd_chats, "new": self.cmd_new, "usage": self.cmd_usage,
                    "settings": self.cmd_settings, "support": self.cmd_support, "help": self.cmd_help,
-                   "github": self.cmd_github}
+                   "github": self.cmd_github, "library": self.cmd_library, "group": self.cmd_group}
         if what in actions:
             actions[what](s, "")
 
@@ -2033,6 +2090,8 @@ class PanelMixin:
     def panel(self, s, mid=None):
         owner = s.owner
         rows = [[btn("📊 Status", "a:status"), btn("🆘 Support inbox", "sp:i:0")]]
+        if not owner:
+            rows.append([btn("📚 Manage library", "h:library")])
         if owner:
             maint = self.access.setting("maintenance") == "1"
             rows += [[btn("👥 Users", "a:users:0"), btn("📢 Broadcast", "a:ask:broadcast")],
@@ -2045,7 +2104,7 @@ class PanelMixin:
                      [btn("💬 All chats", "a:allchats:0"), btn("🗂 Recent files", "a:files:0")],
                      [btn("🗄 Storage channel", "a:ask:storage_channel"), btn("♻️ Backup now", "a:dbbackup")],
                      [btn("📤 Export DB", "a:dbexport"), btn("📥 Import DB", "a:dbimport")],
-                     [btn("🔑 Change API", "a:api")]]
+                     [btn("🤖 AI APIs (main + extra)", "x:list"), btn("📚 Library", "h:library")]]
         rows.append([btn("🏠 Menu", "h:menu")])
         text = "👑 Owner panel" if owner else "🛡 Admin panel"
         if mid:
@@ -2080,7 +2139,11 @@ class PanelMixin:
                  f"💾 All users' files: {human(dir_size(USERS_DIR))}",
                  f"🖥 VPS disk: {human(disk.free)} free of {human(disk.total)}",
                  f"🗄 Storage channel: {a.storage_channel or 'not set'}",
-                 f"🤖 API: {core.SET.base_url}  ·  model {core.SET.model}"]
+                 f"🤖 API: {core.SET.base_url}  ·  model {core.SET.model}",
+                 f"➕ Extra APIs: " + (", ".join(p["name"] for p in self.providers.items) or "none"),
+                 f"📚 Library: {a.q('SELECT COUNT(*) c FROM library')[0]['c']} files, "
+                 f"{a.q('SELECT COALESCE(SUM(downloads),0) c FROM library')[0]['c']} downloads",
+                 f"👥 Group repositories: {a.q('SELECT COUNT(*) c FROM repo_groups')[0]['c']}"]
         if top:
             lines.append("🔝 Most active today: " + ", ".join(f"{a.name(r['user_id'])} ({r['messages']})" for r in top))
         return "\n".join(lines)
@@ -2171,6 +2234,7 @@ class PanelMixin:
     def remove_user(self, uid):
         if self.access.is_owner(uid):
             return "The owner can't be removed."
+        self.drop_groups(uid)
         existed = self.access.remove(uid)
         with self.lock:
             sess = self.sessions.pop(uid, None)
@@ -2383,7 +2447,7 @@ class PanelMixin:
         with self.lock:                              # live chats switch too
             sessions = list(self.sessions.values())
         for other in sessions:
-            if other.agent.model not in models:
+            if other.agent.model not in models and "::" not in other.agent.model:
                 other.agent.model = core.SET.model
                 other.user.set("model", None)
         extra = "" if core.SET.model == old_model else f"\nDefault model is now {core.SET.model} - /model to change it."
@@ -2430,6 +2494,7 @@ class PanelMixin:
             self.access.con.close()
             shutil.copy2(candidate, BOT_HOME / "bot.sqlite3")
             self.access = Access()
+            self.lib_init()
             self.access.set_owner(s.user.uid, frm_name)
             s.say(f"✅ Database imported. The previous one is saved on the server as {safety.name}.")
 
@@ -2642,11 +2707,728 @@ class SupportMixin:
             self.edit(s.chat_id, mid, f"✅ Ticket #{num} closed.", markup=kb([btn("⬅️ Inbox", "sp:i:0")]))
 
 
+# ───────────────────────── extra AI APIs (besides the main one) ─────────────────────────
+PROVIDERS_FILE = BOT_HOME / "providers.json"       # holds API keys: kept out of the database and its backups
+NON_CHAT = re.compile(r"embed|whisper|tts|transcri|moderation|rerank|image|imagen|veo|dall|audio|realtime|sora|aqa", re.I)
+MAX_TEST_MODELS = 60
+
+
+class Providers:
+    def __init__(self):
+        self.lock = threading.Lock()
+        try:
+            self.items = json.loads(PROVIDERS_FILE.read_text("utf-8"))
+        except Exception:
+            self.items = []
+
+    def save(self):
+        private_dir(BOT_HOME)
+        write_private(PROVIDERS_FILE, json.dumps(self.items, indent=1))
+
+    def get(self, name):
+        return next((p for p in self.items if p["name"].lower() == name.lower()), None)
+
+    def add(self, name, base_url, api_key, models):
+        with self.lock:
+            self.items = [p for p in self.items if p["name"].lower() != name.lower()]
+            self.items.append({"name": name, "base_url": base_url, "api_key": api_key, "models": models})
+            self.save()
+
+    def delete(self, name):
+        with self.lock:
+            self.items = [p for p in self.items if p["name"].lower() != name.lower()]
+            self.save()
+
+    def route(self, model):
+        name, sep, real = (model or "").partition("::")
+        p = self.get(name) if sep else None
+        return (p["base_url"], p["api_key"], real) if p else None
+
+    def models(self):
+        return [f"{p['name']}::{m}" for p in self.items for m in p["models"]]
+
+
+def model_label(model):
+    return model.replace("::", " › ", 1)
+
+
+class ApiMixin:
+    def model_answers(self, base_url, api_key, model):
+        """True if the model really answers a tiny sum (tried twice)."""
+        payload = json.dumps({"model": model, "messages": [{"role": "user", "content": "What is 2+3? Reply with the number only."}]}).encode()
+        for _attempt in range(2):
+            try:
+                req = urllib.request.Request(base_url + "/chat/completions", data=payload, headers={
+                    "Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "User-Agent": "atp-code/" + core.VERSION})
+                with urllib.request.urlopen(req, timeout=40) as r:
+                    text = json.load(r)["choices"][0]["message"].get("content") or ""
+                if re.search(r"(?<![\d.])5(?!\d)|\bfive\b", text, re.I):
+                    return True
+            except Exception:  # noqa: BLE001
+                time.sleep(1)
+        return False
+
+    def working_models(self, base_url, api_key):
+        """(models that answered, number tested, number offered)."""
+        offered = self.probe_models(base_url, api_key)
+        chat_models = [m for m in offered if not NON_CHAT.search(m)][:MAX_TEST_MODELS]
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            passed = list(pool.map(lambda m: self.model_answers(base_url, api_key, m), chat_models))
+        return [m for m, ok in zip(chat_models, passed) if ok], len(chat_models), len(offered)
+
+    def add_provider(self, s, name, base_url, api_key):
+        s.say(f"⏳ Checking {name}: reading its model list and asking each model a small question...")
+        try:
+            models, tested, offered = self.working_models(base_url, api_key)
+        except Exception as e:  # noqa: BLE001
+            return s.say(f"⚠️ Could not read models from that API: {core.describe_error(e)[:400]}")
+        if not models:
+            return s.say(f"❌ {name} offers {offered} model(s), but none of the {tested} tested answered. Not added.")
+        self.providers.add(name, base_url, api_key, models)
+        skipped = f" (only the first {MAX_TEST_MODELS} chat models are tested)" if offered > MAX_TEST_MODELS else ""
+        s.say(f"✅ {name} added: {len(models)} of {tested} tested models answered{skipped}.\n"
+              + "\n".join("• " + m for m in models[:30]) + ("\n…" if len(models) > 30 else "") + "\n\nPick them with /model.")
+
+    def apis_view(self, s, mid=None):
+        lines = ["🤖 AI APIs", "", f"⭐ Main (Set main API replaces it)\n{core.SET.base_url}\nDefault model: {core.SET.model}"]
+        rows = [[btn("⭐ Set main API", "a:api"), btn("➕ Add extra API", "x:add")]]
+        for i, p in enumerate(self.providers.items):
+            lines.append(f"\n➕ {p['name']} · {len(p['models'])} working model(s)\n{p['base_url']}")
+            rows.append([btn(f"🔁 Re-test {p['name']}"[:30], f"x:test:{i}"), btn(f"🗑 Delete {p['name']}"[:30], f"x:del:{i}")])
+        if not self.providers.items:
+            lines.append("\nNo extra APIs yet.")
+        rows.append([btn("⬅️ Panel", "a:home")])
+        text = "\n".join(lines)
+        if mid:
+            self.edit(s.chat_id, mid, text, markup=kb(*rows))
+        else:
+            self.send(s.chat_id, text, markup=kb(*rows))
+
+    def cmd_apis(self, s, arg):
+        if s.owner:
+            self.apis_view(s)
+
+    def api_callback(self, s, rest, mid):
+        if not s.owner:
+            return
+        action, _, value = rest.partition(":")
+        item = self.providers.items[int(value)] if value.isdigit() and int(value) < len(self.providers.items) else None
+        if action == "add":
+            s.awaiting = ("xapi_name", 0)
+            s.say("Send a name for the extra API, e.g. Grok or Google.\n/cancel to stop.")
+        elif action == "del" and item:
+            self.edit(s.chat_id, mid, f"Delete the extra API {item['name']}?",
+                      markup=kb([btn("🗑 Yes, delete", f"x:dely:{value}"), btn("Cancel", "x:list")]))
+        elif action == "dely" and item:
+            self.providers.delete(item["name"])
+            self.drop_missing_models()
+            self.apis_view(s, mid)
+        elif action == "test" and item:
+            self.add_provider(s, item["name"], item["base_url"], item["api_key"])
+        else:
+            self.apis_view(s, mid)
+
+    def api_input(self, s, kind, text):
+        if not s.owner:
+            return
+        if kind == "xapi_name":
+            name = text.strip()[:20]
+            if not re.fullmatch(r"[\w .\-]{1,20}", name):
+                s.awaiting = ("xapi_name", 0)
+                return s.say("Use letters, numbers, spaces, dot or dash (max 20). Try again or /cancel.")
+            s.pending_xapi = {"name": name}
+            s.awaiting = ("xapi_url", 0)
+            hint = {"grok": "\nFor Grok (xAI): https://api.x.ai/v1",
+                    "google": "\nFor Google Gemini: https://generativelanguage.googleapis.com/v1beta/openai"}.get(name.lower(), "")
+            return s.say(f"Now send the API base URL (OpenAI-compatible).{hint}")
+        if kind == "xapi_url":
+            if not re.match(r"^https?://", text.strip()):
+                s.awaiting = ("xapi_url", 0)
+                return s.say("That doesn't look like a URL. Try again or /cancel.")
+            s.pending_xapi["url"] = text.strip().rstrip("/")
+            s.awaiting = ("xapi_key", 0)
+            return s.say("Now send its API key. I'll delete your message after reading it.")
+        if kind == "xapi_key" and s.pending_xapi.get("url"):
+            info, s.pending_xapi = s.pending_xapi, {}
+            self.add_provider(s, info["name"], info["url"], text.strip())
+
+    # ---- choosing a model (main + extra) ----
+    def available_models(self):
+        try:
+            main = core.list_models()
+        except Exception:  # noqa: BLE001
+            main = [core.SET.model]
+        return main + self.providers.models()
+
+    def cmd_model(self, s, arg):
+        s.models = self.available_models()
+        if arg:
+            hit = next((m for m in s.models if arg.lower() in (m.lower(), model_label(m).lower())), None)
+            if not hit:
+                return s.say("No model by that name. Use /model to pick from the list.")
+            return self.choose_model(s, hit)
+        self.model_page(s, 0)
+
+    def model_page(self, s, page, mid=None):
+        per = 20
+        rows = [[btn(("● " if m == s.agent.model else "") + model_label(m)[:55], f"m:{page * per + i}")]
+                for i, m in enumerate(s.models[page * per:(page + 1) * per])]
+        nav = []
+        if page:
+            nav.append(btn("◀", f"mp:{page - 1}"))
+        if (page + 1) * per < len(s.models):
+            nav.append(btn("▶", f"mp:{page + 1}"))
+        text = f"Choose a model ({len(s.models)} available):"
+        if mid:
+            self.edit(s.chat_id, mid, text, markup=kb(*rows, nav))
+        else:
+            self.send(s.chat_id, text, markup=kb(*rows, nav))
+
+    def model_page_callback(self, s, rest, mid):
+        if rest.isdigit() and s.models:
+            self.model_page(s, int(rest), mid)
+
+    def choose_model(self, s, model):
+        s.agent.model = model
+        s.user.set("model", model)
+        s.say(f"Model: {model_label(model)}")
+
+    def drop_missing_models(self):
+        """After an extra API is removed, chats that used it fall back to the default model."""
+        with self.lock:
+            sessions = list(self.sessions.values())
+        for s in sessions:
+            if "::" in s.agent.model and not self.providers.route(s.agent.model):
+                s.agent.model = core.SET.model
+                s.user.set("model", None)
+
+
+# ───────────────────────── GitHub + group work ─────────────────────────
+class GroupMixin:
+    def group(self, code):
+        rows = self.access.q("SELECT * FROM repo_groups WHERE code=?", code or "")
+        return rows[0] if rows else None
+
+    def group_path(self, g):
+        return USERS_DIR / str(g["creator"]) / "files" / "repos" / g["dir"]
+
+    def group_problem(self, uid, g):
+        """Why `uid` may not use group `g` right now (None = allowed)."""
+        if not g:
+            return "This group link is no longer valid."
+        if self.access.is_banned(uid) or self.access.is_banned(g["creator"]) or not self.access.is_member(g["creator"]):
+            return "This group is not available."
+        if uid != g["creator"] and not self.access.q("SELECT 1 FROM group_members WHERE code=? AND user_id=?", g["code"], uid):
+            return "You are no longer a member of this group."
+        if not User(g["creator"]).gh_token():
+            return "The group owner has signed out of GitHub."
+        if not (self.group_path(g) / ".git").is_dir():
+            return "The shared repository was removed."
+        return None
+
+    def check_group(self, s):
+        """Leave the shared repository if access was withdrawn. Returns False when it was."""
+        if not s.group:
+            return True
+        problem = self.group_problem(s.user.uid, self.group(s.group))
+        if problem:
+            self.leave_session_group(s)
+            s.say(f"👥 {problem} You're back in your own workspace.")
+            return False
+        return True
+
+    def leave_session_group(self, s):
+        s.group = None
+        s.agent.extra_roots = []
+        s.agent.set_workdir(s.user.work, reset=True)
+
+    def open_group(self, s, code):
+        g = self.group(code)
+        problem = self.group_problem(s.user.uid, g)
+        if problem:
+            return s.say("👥 " + problem)
+        if s.busy:
+            return s.say("A task is running - /stop it first.")
+        path = self.group_path(g).resolve()
+        s.group = code
+        s.agent.extra_roots = [path]
+        s.agent.set_workdir(path, reset=True)
+        who = "your own" if g["creator"] == s.user.uid else f"{self.access.name(g['creator'])}'s"
+        s.say(f"👥 Group work: {who} repository {g['repo']}\nAsk me to change files, then use 🐙 GitHub → Commit / Push / Pull. "
+              f"Everyone in the group edits the same copy. /group to leave.")
+
+    def create_group(self, s):
+        ctx = self.repo_ctx(s)
+        if s.group or not ctx or not self.is_own_repo(s, ctx["root"]):
+            return s.say("Open one of YOUR repositories first (🐙 GitHub → My repos), then turn on group work.")
+        if not s.user.gh_token():
+            return s.say("Sign in to GitHub first.")
+        rows = self.access.q("SELECT code FROM repo_groups WHERE creator=? AND dir=?", s.user.uid, ctx["root"].name)
+        if rows:
+            code = rows[0]["code"]
+        else:
+            code = "invgroup" + secrets.token_hex(12)
+            self.access.x("INSERT INTO repo_groups(code,creator,repo,dir,created_at) VALUES(?,?,?,?,?)",
+                          code, s.user.uid, ctx["full"], ctx["root"].name, time.time())
+        self.send_link(s, code)
+
+    def send_link(self, s, code):
+        g = self.group(code)
+        s.say(f"👥 Group work is ON for {g['repo']}.\n\nAnyone who opens this link can use the bot and work in this repository "
+              f"with YOUR GitHub access to it (only this repo):\n\nhttps://t.me/{self.username}?start={code}\n\n"
+              f"Share it only with people you trust. /group → New link or Stop to take access away.")
+
+    def join_group(self, uid, name, code):
+        g = self.group(code)
+        if not g or self.access.is_banned(uid):
+            return self.send(uid, "This group link is no longer valid.")
+        if not self.access.is_member(uid):
+            self.access.add(uid, name)
+        if uid != g["creator"]:
+            self.access.x("INSERT OR IGNORE INTO group_members(code,user_id,joined_at) VALUES(?,?,?)", code, uid, time.time())
+            self.notify(g["creator"], f"👥 {name} (id {uid}) joined your group for {g['repo']}.")
+        self.open_group(self.session(uid), code)
+
+    def drop_groups(self, uid, memberships=True):
+        """Stop every group this user created (and optionally leave the others)."""
+        for row in self.access.q("SELECT code FROM repo_groups WHERE creator=?", uid):
+            self.access.x("DELETE FROM group_members WHERE code=?", row["code"])
+            self.access.x("DELETE FROM repo_groups WHERE code=?", row["code"])
+        if memberships:
+            self.access.x("DELETE FROM group_members WHERE user_id=?", uid)
+
+    def cmd_group(self, s, arg):
+        uid, rows = s.user.uid, []
+        for g in self.access.q("SELECT * FROM repo_groups WHERE creator=?", uid):
+            rows.append([btn(f"▶ Mine: {g['repo']}"[:40], f"gr:w:{g['code']}")])
+            rows.append([btn("🔗 Link", f"gr:l:{g['code']}"), btn("♻️ New link", f"gr:n:{g['code']}"),
+                         btn("👤 Members", f"gr:m:{g['code']}"), btn("⛔ Stop", f"gr:x:{g['code']}")])
+        for g in self.access.q("SELECT g.* FROM repo_groups g JOIN group_members m USING(code) WHERE m.user_id=?", uid):
+            rows.append([btn(f"▶ {self.access.name(g['creator'])}: {g['repo']}"[:40], f"gr:w:{g['code']}"),
+                         btn("Leave", f"gr:q:{g['code']}")])
+        if s.group:
+            rows.append([btn("⏏️ Back to my own workspace", "gr:o:x")])
+        rows.append([btn("➕ Group work for the current repo", "gr:c:x"), btn("🏠 Menu", "h:menu")])
+        self.send(s.chat_id, "👥 Group work\nShare one of your repositories with a link; everyone who joins works on it together.",
+                  markup=kb(*rows))
+
+    def group_callback(self, s, rest, mid):
+        action, _, value = rest.partition(":")
+        uid = s.user.uid
+        if action == "c":
+            return self.create_group(s)
+        if action == "o":
+            if s.busy:
+                return s.say("A task is running - /stop it first.")
+            self.leave_session_group(s)
+            return s.say("⏏️ You're in your own workspace again.")
+        if action == "w":
+            return self.open_group(s, value)
+        if action == "k":                       # remove a member: value = code:user
+            code, _, member = value.partition(":")
+            g = self.group(code)
+            if g and g["creator"] == uid and member.isdigit():
+                self.access.x("DELETE FROM group_members WHERE code=? AND user_id=?", code, int(member))
+                self.kick_from(code, int(member))
+                s.say(f"Removed {self.access.name(int(member))}. Use ♻️ New link too, or they can rejoin with the old one.")
+            return
+        g = self.group(value)
+        if not g:
+            return s.say("That group no longer exists.")
+        if action == "q" and g["creator"] != uid:
+            self.access.x("DELETE FROM group_members WHERE code=? AND user_id=?", value, uid)
+            if s.group == value:
+                self.leave_session_group(s)
+            return s.say("You left the group.")
+        if g["creator"] != uid:                  # everything below is for the group's creator only
+            return
+        if action == "l":
+            self.send_link(s, value)
+        elif action == "n":
+            new = "invgroup" + secrets.token_hex(12)
+            self.access.x("UPDATE repo_groups SET code=? WHERE code=?", new, value)
+            self.access.x("UPDATE group_members SET code=? WHERE code=?", new, value)
+            with self.lock:
+                for other in self.sessions.values():
+                    if other.group == value:
+                        other.group = new
+            self.send_link(s, new)
+        elif action == "m":
+            members = self.access.q("SELECT user_id FROM group_members WHERE code=?", value)
+            rows = [[btn(f"➖ {self.access.name(m['user_id'])} · {m['user_id']}"[:50], f"gr:k:{value}:{m['user_id']}")]
+                    for m in members[:40]]
+            self.send(s.chat_id, "Tap a member to remove:" if members else "Nobody has joined yet.", markup=kb(*rows) if rows else None)
+        elif action == "x":
+            self.access.x("DELETE FROM group_members WHERE code=?", value)
+            self.access.x("DELETE FROM repo_groups WHERE code=?", value)
+            with self.lock:
+                others = [o for o in self.sessions.values() if o.group == value]
+            for other in others:
+                other.stop(clear=True)
+                other.wait_idle()
+                self.leave_session_group(other)
+                other.say("👥 The group was stopped. You're back in your own workspace.")
+            s.say("⛔ Group work stopped. The link no longer works.")
+
+    def kick_from(self, code, uid):
+        with self.lock:
+            other = self.sessions.get(uid)
+        if other and other.group == code:
+            other.stop(clear=True)
+            other.wait_idle()
+            self.check_group(other)
+
+    # ---- git: only repositories the bot cloned, run so that repo content can't execute anything ----
+    def is_own_repo(self, s, root):
+        return root.parent == s.user.repos.resolve()
+
+    def repo_ctx(self, s):
+        """{root, full, token} for the repository this session is in, or None."""
+        cwd = s.agent.cwd.resolve()
+        if s.group:
+            g = self.group(s.group)
+            if self.group_problem(s.user.uid, g):
+                return None
+            return {"root": self.group_path(g).resolve(), "full": g["repo"], "token": User(g["creator"]).gh_token(),
+                    "owner_info": User(g["creator"]).gh_info()}
+        try:
+            root = s.user.repos.resolve() / cwd.relative_to(s.user.repos.resolve()).parts[0]
+        except (ValueError, IndexError):
+            if not s.owner:
+                return None
+            # the owner may also use git in any repository of their own workspace (e.g. made with shell commands)
+            root = next((d for d in [cwd, *cwd.parents] if s.agent.inside(d) and (d / ".git").is_dir()), None)
+            if root is None:
+                return None
+            return {"root": root, "full": core.origin_repo(root), "token": s.user.gh_token(), "owner_info": s.user.gh_info()}
+        full = (s.user.get("repo_names") or {}).get(root.name) or core.origin_repo(root)
+        if not full or not (root / ".git").is_dir():
+            return None
+        return {"root": root, "full": full, "token": s.user.gh_token(), "owner_info": s.user.gh_info()}
+
+    def safe_git(self, s, ctx, *args):
+        info = ctx["owner_info"]
+        email = f"{info.get('id', 0)}+{info.get('login', 'bot')}@users.noreply.github.com"
+        cmd = ["git", f"--git-dir={ctx['root'] / '.git'}", f"--work-tree={ctx['root']}",
+               "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", "-c", "credential.helper=",
+               "-c", f"user.name={self.access.name(s.user.uid)}", "-c", f"user.email={email}", *args]
+        r = subprocess.run(cmd, cwd=str(ctx["root"]), env=core.isolate_git(core.git_env(ctx["token"])),
+                           capture_output=True, text=True, errors="replace", timeout=180)
+        return r.returncode, ((r.stdout or "") + (r.stderr or "")).rstrip()
+
+    def _ctx_or_say(self, s):
+        if not self.check_group(s):
+            return None
+        ctx = self.repo_ctx(s)
+        if not ctx:
+            s.say("Open a repository first: 🐙 GitHub → My repos, or /clone owner/name.")
+        return ctx
+
+    def cmd_status(self, s, arg):
+        ctx = self._ctx_or_say(s)
+        if ctx:
+            s.say("<pre>" + esc(self.safe_git(s, ctx, "status", "-sb")[1][:3500]) + "</pre>", html_mode=True)
+
+    def cmd_diff(self, s, arg):
+        ctx = self._ctx_or_say(s)
+        if ctx:
+            opts = ("--no-ext-diff", "--no-textconv")
+            out = self.safe_git(s, ctx, "diff", "--stat", *opts)[1] + "\n\n" + self.safe_git(s, ctx, "diff", *opts)[1]
+            s.say("<pre>" + esc(out.strip()[:3500] or "No unstaged changes.") + "</pre>", html_mode=True)
+
+    def cmd_commit(self, s, arg):
+        ctx = self._ctx_or_say(s)
+        if not ctx:
+            return
+        code, state = self.safe_git(s, ctx, "status", "--porcelain")
+        if code or not state:
+            return s.say(state[:1000] if code else "Nothing to commit.")
+        self.safe_git(s, ctx, "add", "-A")
+        if not arg:
+            opts = ("--cached", "--no-ext-diff", "--no-textconv")
+            diff = self.safe_git(s, ctx, "diff", "--stat", *opts)[1] + "\n\n" + self.safe_git(s, ctx, "diff", *opts)[1]
+            try:
+                arg = core.chat([{"role": "system", "content": "Write a one-line git commit message (max 70 characters) for this "
+                                  "change. Reply with the message only."}, {"role": "user", "content": diff[:6000]}],
+                                stream=False, model=s.agent.model)[0].strip().splitlines()[0].strip("\"'")[:100]
+            except Exception:  # noqa: BLE001
+                arg = ""
+        s.say(self.safe_git(s, ctx, "commit", "-m", arg or "Update files")[1][:3500] or "Committed.")
+
+    def cmd_push(self, s, arg):
+        ctx = self._ctx_or_say(s)
+        if ctx:                                   # always the recorded repository, never a remote from the folder
+            code, out = self.safe_git(s, ctx, "push", f"https://github.com/{ctx['full']}.git" if ctx["full"] else "origin", "HEAD")
+            s.say(("✅ " if not code else "⚠️ ") + (out[:3500] or "Pushed."))
+
+    def cmd_pull(self, s, arg):
+        ctx = self._ctx_or_say(s)
+        if ctx:
+            branch = self.safe_git(s, ctx, "rev-parse", "--abbrev-ref", "HEAD")[1]
+            code, out = self.safe_git(s, ctx, "pull", "--ff-only", "--no-recurse-submodules",
+                                      f"https://github.com/{ctx['full']}.git", branch)
+            s.say(("✅ " if not code else "⚠️ ") + (out[:3500] or "Up to date."))
+
+
+# ───────────────────────── file library (the catalogue features of main.py) ─────────────────────────
+LIB_DEFAULTS = [("scripts", "📜 Scripts (.lua)", ".lua"), ("apps", "🎮 GG / APK Files", ".apk .apks .xapk .apkm"),
+                ("videos", "🎥 Tutorial Videos", ".mp4 .mkv .mov .webm .m4v"), ("json", "📄 JSON Files", ".json")]
+LIB_BUILTIN = {k for k, _, _ in LIB_DEFAULTS}
+
+
+def message_media(msg):
+    """(kind, file_id, file_name, size) of a document / video / animation message, else None."""
+    for kind in ("animation", "video", "document"):
+        item = msg.get(kind)
+        if item:
+            default = {"video": "video.mp4", "animation": "animation.mp4", "document": "file"}[kind]
+            return kind, item["file_id"], item.get("file_name") or default, item.get("file_size") or 0
+    return None
+
+
+class LibraryMixin:
+    def lib_init(self):
+        for position, (key, label, exts) in enumerate(LIB_DEFAULTS):
+            self.access.x("INSERT OR IGNORE INTO categories(key,label,extensions,position) VALUES(?,?,?,?)", key, label, exts, position)
+
+    def lib_categories(self):
+        return self.access.q("SELECT * FROM categories ORDER BY position, key")
+
+    def lib_category(self, key):
+        rows = self.access.q("SELECT * FROM categories WHERE key=?", key or "")
+        return rows[0] if rows else None
+
+    def lib_count(self, key):
+        return self.access.q("SELECT COUNT(*) c FROM library WHERE category=?", key)[0]["c"]
+
+    def _show(self, s, mid, text, rows):
+        if mid:
+            self.edit(s.chat_id, mid, text, markup=kb(*rows))
+        else:
+            self.send(s.chat_id, text, markup=kb(*rows))
+
+    def lib_home(self, s, mid=None):
+        admin = self.access.is_admin(s.user.uid)
+        rows = [[btn(f"{c['label']} ({self.lib_count(c['key'])})"[:60], f"lb:c:{c['key']}:0")] for c in self.lib_categories()]
+        if admin:
+            rows.append([btn("➕ Add category", "lb:newcat"), btn("📦 Bulk upload (auto)", "lb:bulk:auto")])
+        rows.append([btn("🏠 Menu", "h:menu")])
+        self._show(s, mid, "📚 Library\nChoose a category.", rows)
+
+    def cmd_library(self, s, arg):
+        self.lib_home(s)
+
+    def cmd_done(self, s, arg):
+        if s.bulk:
+            count, s.bulk, s.bulk_count = s.bulk_count, None, 0
+            s.say(f"✅ Bulk upload finished: {count} file(s).")
+            self.lib_changed()
+        else:
+            s.say("No bulk upload is running.")
+
+    def lib_category_view(self, s, key, page, mid=None):
+        c = self.lib_category(key)
+        if not c:
+            return self.lib_home(s, mid)
+        items = self.access.q("SELECT id,name FROM library WHERE category=? ORDER BY id DESC LIMIT 8 OFFSET ?", key, page * 8)
+        total = self.lib_count(key)
+        rows = [[btn(r["name"][:60], f"lb:f:{r['id']}")] for r in items]
+        nav = []
+        if page:
+            nav.append(btn("◀", f"lb:c:{key}:{page - 1}"))
+        if (page + 1) * 8 < total:
+            nav.append(btn("▶", f"lb:c:{key}:{page + 1}"))
+        rows.append(nav)
+        if self.access.is_admin(s.user.uid):
+            rows.append([btn("➕ Upload", f"lb:up:{key}"), btn("📦 Bulk", f"lb:bulk:{key}")])
+            if key not in LIB_BUILTIN:
+                rows.append([btn("✏️ Rename", f"lb:ren:{key}"), btn("🧩 Types", f"lb:ext:{key}"), btn("🗑 Category", f"lb:delcat:{key}")])
+        rows.append([btn("⬅️ Library", "lb:home")])
+        self._show(s, mid, f"{c['label']}\n{total} file(s) · types: {c['extensions'] or 'any'}", rows)
+
+    def lib_item(self, ident):
+        rows = self.access.q("SELECT * FROM library WHERE id=?", ident)
+        return rows[0] if rows else None
+
+    def lib_card(self, s, ident, mid=None):
+        r = self.lib_item(ident)
+        if not r:
+            return self.lib_home(s, mid)
+        rows = [[btn("⬇️ Download", f"lb:get:{ident}"), btn("🔗 Share link", f"lb:link:{ident}")]]
+        if self.access.is_admin(s.user.uid):
+            rows.append([btn("🗑 Delete", f"lb:del:{ident}")])
+        rows.append([btn("⬅️ Back", f"lb:c:{r['category']}:0")])
+        self._show(s, mid, f"📄 {r['name']}\n{r['description'] or ''}\n\nFile: {r['original_name']} · {human(r['size'] or 0)}"
+                           f"\nDownloads: {r['downloads']}", rows)
+
+    def lib_send(self, uid, ident):
+        r = self.lib_item(ident)
+        if not r:
+            return self.send(uid, "That file is no longer available.")
+        caption = f"{r['name']}\n{r['description'] or ''}"[:1000]
+        channel = self.access.storage_channel
+        sent = False
+        if channel and r["storage_message_id"]:
+            try:
+                self.api("copyMessage", chat_id=uid, from_chat_id=channel, message_id=r["storage_message_id"], caption=caption)
+                sent = True
+            except TgError:
+                pass
+        if not sent:
+            method = {"video": "sendVideo", "animation": "sendAnimation"}.get(r["kind"], "sendDocument")
+            self.api(method, chat_id=uid, caption=caption, **{method[4:].lower(): r["file_id"]})
+        self.access.x("UPDATE library SET downloads=downloads+1 WHERE id=?", ident)
+
+    def lib_store(self, s, msg, media, key, name, description):
+        """Save one file in the catalogue (Telegram keeps the bytes; no VPS disk is used)."""
+        kind, file_id, original, size = media
+        storage_id, channel = None, self.access.storage_channel
+        if channel:
+            try:
+                copied = self.api("copyMessage", chat_id=channel, from_chat_id=s.chat_id, message_id=msg["message_id"])
+                storage_id = copied.get("message_id") if isinstance(copied, dict) else None
+            except TgError as e:
+                s.say(f"⚠️ Could not copy to the storage channel: {e}")
+        cur = self.access.x("INSERT INTO library(name,original_name,category,description,file_id,kind,size,storage_message_id,uploaded_by,uploaded_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?)", name[:100], original, key, description[:600], file_id, kind, size,
+                            storage_id, s.user.uid, time.time())
+        self.access.log_file(s.user.uid, original, f"library/{key}/{original}", "library", size, storage_id)
+        return cur.lastrowid
+
+    def lib_type_ok(self, c, filename):
+        allowed = c["extensions"].split()
+        return not allowed or Path(filename).suffix.lower() in allowed
+
+    def lib_upload(self, s, msg):
+        """A file sent by an admin while an upload is in progress."""
+        media = message_media(msg)
+        if s.bulk:
+            ext = Path(media[2]).suffix.lower()
+            key = s.bulk if s.bulk != "auto" else next((c["key"] for c in self.lib_categories() if ext in c["extensions"].split()), None)
+            c = self.lib_category(key)
+            if not c or not self.lib_type_ok(c, media[2]):
+                return s.say(f"Skipped {media[2]}: no matching category for that file type.")
+            self.lib_store(s, msg, media, key, Path(media[2]).stem, "")
+            s.bulk_count += 1
+            return s.say(f"✅ Added {media[2]} to {c['label']}. Send more, or /done.")
+        key = s.awaiting[1]
+        c = self.lib_category(key)
+        if not c or not self.lib_type_ok(c, media[2]):
+            return s.say(f"That category accepts: {c['extensions'] if c else '?'}. Send another file or /cancel.")
+        s.upload = {"msg": msg, "media": media, "key": key}
+        s.awaiting = ("lib_name", 0)
+        s.say(f"Got {media[2]}. Send a display name for it (or: skip).")
+
+    def lib_changed(self):
+        """Like main.py: a fresh database backup after the catalogue changes."""
+        if self.access.storage_channel:
+            threading.Thread(target=self.backup_db, daemon=True).start()
+
+    def lib_input(self, s, kind, target, text):
+        if not self.access.is_admin(s.user.uid):
+            return
+        skip = text.strip().lower() in ("skip", "/skip")
+        if kind == "lib_file":
+            s.awaiting = ("lib_file", target)
+            return s.say("Send the file itself, or /cancel.")
+        if kind == "lib_name" and s.upload:
+            s.upload["name"] = Path(s.upload["media"][2]).stem if skip else text.strip()
+            s.awaiting = ("lib_desc", 0)
+            return s.say("Now send a short description (or: skip).")
+        if kind == "lib_desc" and s.upload:
+            up, s.upload = s.upload, None
+            if not self.lib_category(up["key"]):
+                return s.say("That category was deleted.")
+            ident = self.lib_store(s, up["msg"], up["media"], up["key"], up["name"], "" if skip else text.strip())
+            self.lib_changed()
+            return self.lib_card(s, ident)
+        if kind in ("lib_newcat", "lib_ren"):
+            label = text.strip()[:40]
+            if not label or any(c["label"].lower() == label.lower() for c in self.lib_categories()):
+                s.awaiting = (kind, target)
+                return s.say("Send a unique name, or /cancel.")
+            if kind == "lib_ren":
+                self.access.x("UPDATE categories SET label=? WHERE key=?", label, target)
+                self.lib_changed()
+                return self.lib_category_view(s, target, 0)
+            s.newcat = label
+            s.awaiting = ("lib_types", 0)
+            return s.say("Which file types? e.g. .py .txt   (send: any  for every type)")
+        if kind in ("lib_types", "lib_ext"):
+            raw = text.strip().lower()
+            exts = [] if raw in ("any", "all", "*") else ["." + p.lstrip("*.") for p in re.split(r"[\s,]+", raw) if p]
+            if raw not in ("any", "all", "*") and (not exts or not all(re.fullmatch(r"\.[a-z0-9_+-]{1,12}", e) for e in exts)):
+                s.awaiting = (kind, target)
+                return s.say("Send types like .py .txt, or: any")
+            if kind == "lib_types":
+                key = "u" + secrets.token_hex(3)
+                position = self.access.q("SELECT COALESCE(MAX(position),0)+1 p FROM categories")[0]["p"]
+                self.access.x("INSERT INTO categories(key,label,extensions,position) VALUES(?,?,?,?)", key, s.newcat, " ".join(exts), position)
+            else:
+                key = target
+                self.access.x("UPDATE categories SET extensions=? WHERE key=?", " ".join(exts), key)
+            self.lib_changed()
+            return self.lib_category_view(s, key, 0)
+
+    def lib_callback(self, s, rest, mid):
+        parts = rest.split(":")
+        action, value = parts[0], parts[1] if len(parts) > 1 else ""
+        admin = self.access.is_admin(s.user.uid)
+        if action == "home":
+            return self.lib_home(s, mid)
+        if action == "c":
+            return self.lib_category_view(s, value, int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0, mid)
+        if action == "f" and value.isdigit():
+            return self.lib_card(s, int(value), mid)
+        if action == "get" and value.isdigit():
+            return self.lib_send(s.user.uid, int(value))
+        if action == "link" and value.isdigit():
+            return s.say(f"🔗 https://t.me/{self.username}?start=file_{value}")
+        if not admin:
+            return
+        if action == "newcat":
+            s.awaiting = ("lib_newcat", 0)
+            return s.say("Send the name of the new category, e.g. 🐍 Python Scripts\n/cancel to stop.")
+        if action == "bulk" and (value == "auto" or self.lib_category(value)):
+            s.bulk, s.bulk_count, s.awaiting = value, 0, None
+            return s.say("📦 Bulk upload is on. Send the files; /done when finished.")
+        c = self.lib_category(value) if action in ("up", "ren", "ext", "delcat", "delcaty") else None
+        if action == "up" and c:
+            s.awaiting = ("lib_file", value)
+            return s.say(f"Send the file for {c['label']} ({c['extensions'] or 'any type'}).\n/cancel to stop.")
+        if action in ("ren", "ext") and c and value not in LIB_BUILTIN:
+            s.awaiting = ("lib_ren" if action == "ren" else "lib_ext", value)
+            return s.say("Send the new name." if action == "ren" else "Send the file types, e.g. .py .txt  (or: any)")
+        if action in ("delcat", "delcaty") and c and value not in LIB_BUILTIN:
+            if self.lib_count(value):
+                return s.say("That category still has files. Delete them first.")
+            if action == "delcat":
+                return self._show(s, mid, f"Delete the category {c['label']}?",
+                                  [[btn("Yes, delete", f"lb:delcaty:{value}"), btn("Cancel", f"lb:c:{value}:0")]])
+            self.access.x("DELETE FROM categories WHERE key=?", value)
+            self.lib_changed()
+            return self.lib_home(s, mid)
+        if action in ("del", "dely") and value.isdigit():
+            r = self.lib_item(int(value))
+            if not r:
+                return self.lib_home(s, mid)
+            if action == "del":
+                return self._show(s, mid, f"Delete “{r['name']}” from the library?",
+                                  [[btn("Yes, delete", f"lb:dely:{value}"), btn("Cancel", f"lb:f:{value}")]])
+            self.access.x("DELETE FROM library WHERE id=?", int(value))
+            self.lib_changed()
+            return self.lib_category_view(s, r["category"], 0, mid)
+
+
 # ───────────────────────── the bot ─────────────────────────
-class Bot(FilesMixin, PanelMixin, SupportMixin):
+class Bot(ApiMixin, GroupMixin, LibraryMixin, FilesMixin, PanelMixin, SupportMixin):
     def __init__(self, token, open_mode=False):
         self.token, self.open_mode = token, open_mode
         self.access = Access()
+        self.providers = Providers()
+        core.ROUTER = self.providers.route
+        core.GIT_HOME = private_dir(BOT_HOME / "githome")
+        self.lib_init()
         self.sessions, self.groups, self.warned, self.counts = {}, {}, set(), {}
         self.pair_code = None
         self.lock = threading.Lock()
@@ -2774,7 +3556,7 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
     def log_and_store(self, uid, path, kind):
         """Record a file in the database and, if set up, keep a copy of it in the storage channel."""
         try:
-            relpath = str(path.relative_to(USERS_DIR / str(uid) / "files"))
+            relpath = str(path.relative_to((USERS_DIR / str(uid) / "files").resolve()))
         except ValueError:
             relpath = path.name
         size = path.stat().st_size if path.is_file() else 0
@@ -2834,6 +3616,7 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
                     self.access.con.close()
                     shutil.copy2(path, BOT_HOME / "bot.sqlite3")
                     self.access = Access()
+                    self.lib_init()
                     print("Recovered the bot database from the pinned storage-channel backup.")
         except Exception as e:  # noqa: BLE001
             print(f"[restore] {e}")
@@ -2875,6 +3658,11 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
         reason = self.blocked(uid)
         if reason:
             return self.notify(uid, reason)
+        if cmd == "start" and arg.startswith("invgroup"):
+            threading.Thread(target=self.join_group, args=(uid, name, arg), daemon=True).start()
+            return
+        if cmd == "start" and arg.startswith("file_") and arg[5:].isdigit():
+            return self.lib_send(uid, int(arg[5:]))
         if cmd == "join":
             return self._join(uid, name, arg)
         if not self.authorize(uid, frm):
@@ -2886,20 +3674,30 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
         s = self.session(uid)
         if cmd:
             if cmd in ("invite", "users", "remove", "broadcast", "addadmin", "removeadmin", "ban", "unban", "setlimit",
-                       "allchats", "changeapi", "exportdb", "importdb") and not s.owner:
+                       "allchats", "changeapi", "exportdb", "importdb", "apis") and not s.owner:
                 return
+            if cmd == "skip" and s.awaiting:
+                kind, target = s.awaiting
+                s.awaiting = None
+                return self.lib_input(s, kind, target, "skip")
             if cmd != "cancel":
                 s.awaiting = None
             threading.Thread(target=self._command, args=(s, cmd, arg), daemon=True).start()
+        elif message_media(msg) and self.access.is_admin(uid) and (s.bulk or (s.awaiting or ("",))[0] == "lib_file"):
+            self.lib_upload(s, msg)
         elif s.awaiting and text:
             kind, target = s.awaiting
             s.awaiting = None
-            if kind == "api_key":                    # don't leave the key sitting in the chat
+            if kind in ("api_key", "xapi_key"):      # don't leave a key sitting in the chat
                 try:
                     self.api("deleteMessage", chat_id=uid, message_id=msg.get("message_id"))
                 except Exception:  # noqa: BLE001
                     pass
-            if kind.startswith("gh_"):
+            if kind.startswith("lib_"):
+                self.lib_input(s, kind, target, text)
+            elif kind.startswith("xapi_"):
+                threading.Thread(target=self._safe, args=(s, self.api_input, s, kind, text), daemon=True).start()
+            elif kind.startswith("gh_"):
                 threading.Thread(target=self._safe, args=(s, self.github_input, s, kind, text.strip()), daemon=True).start()
             elif kind == "rename":
                 self._apply_rename(s, target, text)
@@ -2918,7 +3716,7 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
         elif text:
             if not self.over_limit(s):
                 s.submit(text)
-        elif any(k in msg for k in ("voice", "audio", "video", "video_note", "sticker")):
+        elif any(k in msg for k in ("voice", "audio", "video", "video_note", "sticker", "animation")):
             s.say("I can read documents and photos (send them with a message). Voice/video aren't supported yet.")
 
     def _pair(self, uid, name, code):
@@ -3042,7 +3840,7 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
         s.say(PRIVACY, html_mode=True)
 
     def cmd_cancel(self, s, arg):
-        s.awaiting = None
+        s.awaiting, s.bulk, s.upload = None, None, None
         s.say("Cancelled.")
 
     def cmd_new(self, s, arg):
@@ -3056,7 +3854,7 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
             return s.say("Usage: /get name   (a file in your workspace or an uploaded file)")
         for base in (s.agent.cwd, s.user.uploads, s.user.work):
             p = (base / arg).resolve()
-            if s.agent.inside(p) and p.is_file():
+            if s.agent.inside(p) and p.is_file() and (s.owner or ".git" not in [x.lower() for x in p.parts]):
                 return self.send_document(s.chat_id, p)
         s.say(f"No such file: {arg}")
 
@@ -3073,15 +3871,6 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
         if not arg:
             return s.say("Usage: /btw your question  (answered from the conversation; nothing is added to it)")
         s.say("💭 " + (s.agent.btw(arg) or "(no answer)"))
-
-    def cmd_model(self, s, arg):
-        if arg:
-            s.agent.model = arg
-            s.user.set("model", arg)
-            return s.say(f"Model: {arg}")
-        s.models = core.list_models()[:40]
-        rows = [[{"text": ("● " if m == s.agent.model else "") + m, "callback_data": f"m:{i}"}] for i, m in enumerate(s.models)]
-        self.send(s.chat_id, "Choose a model:", markup={"inline_keyboard": rows})
 
     def cmd_auto(self, s, arg):
         if not s.owner:
@@ -3240,11 +4029,16 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
             rows = [[btn("📚 My repos", "g:repos"), btn("➕ New repo", "g:create")],
                     [btn("📥 Clone", "g:clone"), btn("🍴 Fork", "g:fork")],
                     [btn("📄 Status", "g:status"), btn("🔍 Diff", "g:diff")],
-                    [btn("✅ Commit", "g:commit"), btn("⬆️ Push", "g:push")],
+                    [btn("✅ Commit", "g:commit"), btn("⬆️ Push", "g:push"), btn("⬇️ Pull", "g:pull")],
+                    [btn("👥 Group work", "g:group")],
                     [btn("Sign out", "g:logout")]]
         else:
             text = "🐙 GitHub\nNot signed in."
             rows = [[btn("🔑 Sign in with a code", "g:auth")]]
+            if s.group:        # members of a group can commit and push the shared repository without signing in
+                text += f"\nWorking in the shared repository {self.group(s.group)['repo'] if self.group(s.group) else '?'}"
+                rows += [[btn("📄 Status", "g:status"), btn("🔍 Diff", "g:diff")],
+                         [btn("✅ Commit", "g:commit"), btn("⬆️ Push", "g:push"), btn("⬇️ Pull", "g:pull")]]
         if s.owner:
             rows.append([btn("⚙️ Set OAuth Client ID", "g:client")])
         rows.append([btn("🏠 Menu", "h:menu")])
@@ -3252,7 +4046,8 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
 
     def github_callback(self, s, what, mid):
         actions = {"auth": self.cmd_ghauth, "repos": self.cmd_repos, "status": self.cmd_status, "diff": self.cmd_diff,
-                   "commit": self.cmd_commit, "push": self.cmd_push, "logout": self.cmd_ghlogout}
+                   "commit": self.cmd_commit, "push": self.cmd_push, "logout": self.cmd_ghlogout,
+                   "pull": self.cmd_pull, "group": self.cmd_group}
         prompts = {"create": "Send the new repository name (add the word public to make it public).",
                    "clone": "Send the repository to clone as owner/name.",
                    "fork": "Send the repository to fork as owner/name.",
@@ -3295,6 +4090,7 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
 
     def cmd_ghlogout(self, s, arg):
         s.user.set("gh", None)
+        self.drop_groups(s.user.uid, memberships=False)      # your shared repositories stop working
         s.say("GitHub login removed.")
 
     def cmd_repos(self, s, arg):
@@ -3336,6 +4132,8 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
         if left is not None and self.space_left(s.user) < 0:
             shutil.rmtree(path, ignore_errors=True)     # removes only the copy on this server
             return self.say_full(s)
+        s.user.set("repo_names", dict(s.user.get("repo_names") or {}, **{path.name: full}))
+        s.group, s.agent.extra_roots = None, []
         s.agent.set_workdir(path, reset=True)
         s.say(f"✅ Now working in {full}. New chat started; your previous chat is saved in /chats.")
 
@@ -3363,39 +4161,6 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
         s.say(f"✅ Forked to {repo['full_name']}")
         self.use_repo(s, repo["full_name"], upstream=arg)
 
-    def _git(self, s, *args):
-        return core.git_run(s.agent.cwd, *args, token=s.user.gh_token())
-
-    def cmd_status(self, s, arg):
-        s.say("<pre>" + esc(self._git(s, "status", "-sb")[1][:3500]) + "</pre>", html_mode=True)
-
-    def cmd_diff(self, s, arg):
-        out = self._git(s, "diff", "--stat")[1] + "\n\n" + self._git(s, "diff")[1]
-        s.say("<pre>" + esc(out.strip()[:3500] or "No unstaged changes.") + "</pre>", html_mode=True)
-
-    def cmd_commit(self, s, arg):
-        code, state = self._git(s, "status", "--porcelain")
-        if code:
-            return s.say("This folder isn't a git repository. Open one with /repos or /clone.")
-        if not state:
-            return s.say("Nothing to commit.")
-        self._git(s, "add", "-A")
-        if not arg:
-            diff = self._git(s, "diff", "--cached", "--stat")[1] + "\n\n" + self._git(s, "diff", "--cached")[1]
-            try:
-                arg = core.chat([{"role": "system", "content": "Write a one-line git commit message (max 70 characters) for this "
-                                  "change. Reply with the message only."}, {"role": "user", "content": diff[:6000]}],
-                                stream=False, model=s.agent.model)[0].strip().splitlines()[0].strip("\"'")[:100]
-            except Exception:  # noqa: BLE001
-                arg = ""
-        s.say(self._git(s, "commit", "-m", arg or "Update files")[1][:3500] or "Committed.")
-
-    def cmd_push(self, s, arg):
-        code, out = self._git(s, "push")
-        if code and "upstream" in out:
-            code, out = self._git(s, "push", "-u", "origin", "HEAD")
-        s.say(("✅ " if not code else "⚠️ ") + (out[:3500] or "Pushed."))
-
     # ---- inline buttons: the acting session is always the CLICKER'S ----
     def on_callback(self, cq):
         uid, data = (cq.get("from") or {}).get("id"), cq.get("data", "")
@@ -3409,7 +4174,8 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
             self.access.touch(uid)
             kind, _, rest = data.partition(":")
             menus = {"f": self.fm_callback, "a": self.panel_callback, "sp": self.support_callback,
-                     "h": self.home_callback, "st": self.settings_callback, "g": self.github_callback}
+                     "h": self.home_callback, "st": self.settings_callback, "g": self.github_callback, "gr": self.group_callback,
+                     "lb": self.lib_callback, "x": self.api_callback, "mp": self.model_page_callback}
             if kind in menus:
                 threading.Thread(target=self._safe, args=(s, menus[kind], s, rest, mid), daemon=True).start()
             elif kind == "p":
@@ -3420,7 +4186,7 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
             elif kind == "m" and rest.isdigit() and int(rest) < len(s.models):
                 s.agent.model = s.models[int(rest)]
                 s.user.set("model", s.agent.model)
-                self.edit(uid, mid, f"Model: {s.agent.model}")
+                self.edit(uid, mid, f"Model: {model_label(s.agent.model)}")
             elif kind == "cl" and rest.isdigit():
                 self._chat_page(s, int(rest), mid)
             elif kind in ("cv", "co", "cr", "cx", "cd", "cdy"):
@@ -3449,6 +4215,8 @@ class Bot(FilesMixin, PanelMixin, SupportMixin):
                 if rest == "y":
                     s.stop(clear=True)
                     s.wait_idle()
+                    self.drop_groups(uid)
+                    s.group, s.agent.extra_roots = None, []
                     s.user.wipe()
                     s.agent.reset()
                     s.agent.set_workdir(s.user.work)
